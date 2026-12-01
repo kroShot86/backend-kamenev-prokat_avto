@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 app = Flask(__name__)
 
-# Моделии
+# Модели
 class CarIn(BaseModel):
     brand: str = Field(..., min_length=1)
     model: str = Field(..., min_length=1)
