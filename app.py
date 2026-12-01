@@ -1,10 +1,38 @@
+import os
 import time
+from datetime import timedelta
+from functools import wraps
 from flask import Flask, request, jsonify, g
 from pydantic import BaseModel, Field, ValidationError
+from dotenv import load_dotenv
+from flask_migrate import Migrate
+from flask_bcrypt import Bcrypt
+from flask_jwt_extended import (
+    JWTManager, create_access_token, verify_jwt_in_request, get_jwt_identity
+)
+from sqlalchemy import func
+
+from models import db, Car, Rental, User
+
+load_dotenv()
 
 app = Flask(__name__)
+app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv('DATABASE_URL', 'sqlite:///cars.db')
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY', 'super-secret-default-change-me')
+app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(seconds=int(os.getenv('JWT_TTL_SECONDS', 3600)))
 
-# Модели
+db.init_app(app)
+migrate = Migrate(app, db)
+bcrypt = Bcrypt(app)
+jwt = JWTManager(app)
+
+# ---------- Pydantic-модели ----------
+class UserIn(BaseModel):
+    username: str = Field(..., min_length=3)
+    password: str = Field(..., min_length=6)
+    email: str | None = None
+
 class CarIn(BaseModel):
     brand: str = Field(..., min_length=1)
     model: str = Field(..., min_length=1)
@@ -17,11 +45,11 @@ class CarPatch(BaseModel):
     price_per_day: int | None = Field(default=None, ge=0)
     available: bool | None = None
 
-# Хранилище
-cars_db: dict[int, dict] = {}
-next_id = 1
+class RentalIn(BaseModel):
+    renter_name: str = Field(..., min_length=1)
+    taken_at: str = Field(..., min_length=10, max_length=10)
 
-# Логирование
+# ---------- Логирование ----------
 @app.before_request
 def start_timer():
     g.start_time = time.time()
@@ -32,12 +60,7 @@ def log_request(response):
     print(f"{request.method} {request.path} {response.status_code} {duration:.1f}ms")
     return response
 
-# Health
-@app.get('/health')
-def health():
-    return jsonify({"status": "ok"})
-
-# Хелпер валидации (для 400 и field)
+# ---------- Хелпер валидации ----------
 def validate(model_cls, data):
     try:
         return model_cls(**data), None
@@ -46,51 +69,168 @@ def validate(model_cls, data):
         field = err['loc'][0]
         return None, (jsonify({"error": err['msg'], "field": field}), 400)
 
-# CRUD
-@app.post('/api/cars')
-def create_car():
-    global next_id
+# ---------- Health ----------
+@app.get('/health')
+def health():
+    return jsonify({"status": "ok"})
+
+# ============================================================
+# ДЕКОРАТОРЫ АВТОРИЗАЦИИ
+# ============================================================
+def auth_required(f):
+    """Проверяет либо JWT (Bearer), либо Basic Auth."""
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        auth_header = request.headers.get('Authorization', '')
+        if auth_header.startswith('Bearer '):
+            try:
+                verify_jwt_in_request()
+                user_id = get_jwt_identity()
+                user = db.session.get(User, int(user_id))
+                if user:
+                    g.current_user = user
+                    return f(*args, **kwargs)
+            except Exception:
+                return jsonify({"error": "Invalid token"}), 401
+
+        auth = request.authorization
+        if auth and auth.username and auth.password:
+            user = User.query.filter_by(username=auth.username).first()
+            if user and user.check_password(auth.password):
+                g.current_user = user
+                return f(*args, **kwargs)
+
+        return jsonify({"error": "Unauthorized"}), 401
+    return decorated
+
+
+def owner_required(f):
+    """Проверяет владельца записи."""
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        user = getattr(g, 'current_user', None)
+        if not user:
+            return jsonify({"error": "Authentication required"}), 401
+
+        car_id = kwargs.get('car_id')
+        if car_id is None:
+            return jsonify({"error": "Missing car_id"}), 400
+
+        car = db.session.get(Car, car_id)
+        if not car:
+            return jsonify({"error": "not found"}), 404
+
+        if user.role == 'admin':
+            g.car = car
+            return f(*args, **kwargs)
+
+        if car.owner_id != user.id:
+            return jsonify({"error": "Forbidden: You do not own this car"}), 403
+
+        g.car = car
+        return f(*args, **kwargs)
+    return decorated
+
+# ============================================================
+# ЭНДПОИНТЫ
+# ============================================================
+
+@app.post('/auth/register')
+def register():
     body = request.get_json(silent=True)
     if body is None:
         return jsonify({"error": "Invalid JSON", "field": "body"}), 400
 
-    car, err = validate(CarIn, body)
+    user_in, err = validate(UserIn, body)
     if err:
         return err
 
-    record = {"id": next_id, **car.model_dump()}
-    cars_db[next_id] = record
-    next_id += 1
-    return jsonify(record), 201
+    if User.query.filter_by(username=user_in.username).first():
+        return jsonify({"error": "Username already exists"}), 409
+
+    user = User(username=user_in.username, email=user_in.email)
+    user.set_password(user_in.password)
+    user.role = 'user'
+    db.session.add(user)
+    db.session.commit()
+    return jsonify(user.to_dict()), 201
+
+
+@app.post('/auth/login')
+def login():
+    body = request.get_json(silent=True)
+    if not body or 'username' not in body or 'password' not in body:
+        return jsonify({"error": "Missing username or password"}), 400
+
+    user = User.query.filter_by(username=body['username']).first()
+    if not user or not user.check_password(body['password']):
+        return jsonify({"error": "Invalid credentials"}), 401
+
+    access_token = create_access_token(identity=str(user.id), additional_claims={"role": user.role})
+    return jsonify({"access_token": access_token}), 200
+
+
+@app.get('/auth/me')
+@auth_required
+def me():
+    user = g.current_user
+    return jsonify(user.to_dict())
+
+
+@app.post('/api/cars')
+@auth_required
+def create_car():
+    body = request.get_json(silent=True)
+    if body is None:
+        return jsonify({"error": "Invalid JSON", "field": "body"}), 400
+
+    car_in, err = validate(CarIn, body)
+    if err:
+        return err
+
+    user = g.current_user
+    car = Car(**car_in.model_dump())
+    car.owner_id = user.id
+    db.session.add(car)
+    db.session.commit()
+    return jsonify(car.to_dict()), 201
+
 
 @app.get('/api/cars')
 def list_cars():
     limit = request.args.get('limit', type=int)
     offset = request.args.get('offset', default=0, type=int)
     brand = request.args.get('brand')
+    q = request.args.get('q')
 
-    result = list(cars_db.values())
+    query = Car.query
     if brand is not None:
-        result = [c for c in result if c.get('brand') == brand]
+        query = query.filter(Car.brand == brand)
+    if q:
+        query = query.filter(Car.brand.ilike(f'%{q}%'))
 
     if limit is not None:
-        result = result[offset:offset + limit]
+        query = query.offset(offset).limit(limit)
     else:
-        result = result[offset:]
+        query = query.offset(offset)
 
-    return jsonify(result)
+    cars = query.all()
+    return jsonify([c.to_dict() for c in cars])
+
 
 @app.get('/api/cars/<int:car_id>')
 def get_car(car_id):
-    if car_id not in cars_db:
+    car = db.session.get(Car, car_id)
+    if not car:
         return jsonify({"error": "not found"}), 404
-    return jsonify(cars_db[car_id])
+    return jsonify(car.to_dict())
+
 
 @app.patch('/api/cars/<int:car_id>')
+@auth_required
+@owner_required
 def update_car(car_id):
-    if car_id not in cars_db:
-        return jsonify({"error": "not found"}), 404
-
+    car = g.car
     body = request.get_json(silent=True)
     if body is None:
         return jsonify({"error": "Invalid JSON", "field": "body"}), 400
@@ -99,18 +239,79 @@ def update_car(car_id):
     if err:
         return err
 
-    updates = patch.model_dump(exclude_unset=True)
-    cars_db[car_id].update(updates)
-    return jsonify(cars_db[car_id])
+    for key, value in patch.model_dump(exclude_unset=True).items():
+        setattr(car, key, value)
+    db.session.commit()
+    return jsonify(car.to_dict())
+
 
 @app.delete('/api/cars/<int:car_id>')
+@auth_required
+@owner_required
 def delete_car(car_id):
-    if car_id not in cars_db:
-        return jsonify({"error": "not found"}), 404
-    del cars_db[car_id]
+    car = g.car
+    db.session.delete(car)
+    db.session.commit()
     return '', 204
 
-# Документация (★★)
+
+@app.post('/api/cars/<int:car_id>/rentals')
+@auth_required
+def create_rental(car_id):
+    car = db.session.get(Car, car_id)
+    if not car:
+        return jsonify({"error": "Car not found"}), 404
+
+    if not car.available:
+        return jsonify({"error": "Car is not available"}), 409
+
+    body = request.get_json(silent=True)
+    if body is None:
+        return jsonify({"error": "Invalid JSON", "field": "body"}), 400
+
+    rental_in, err = validate(RentalIn, body)
+    if err:
+        return err
+
+    rental = Rental(car_id=car_id, renter_name=rental_in.renter_name, taken_at=rental_in.taken_at)
+    car.available = False
+    db.session.add(rental)
+    db.session.commit()
+    return jsonify(rental.to_dict()), 201
+
+
+@app.get('/api/cars/<int:car_id>/rentals')
+def list_rentals(car_id):
+    car = db.session.get(Car, car_id)
+    if not car:
+        return jsonify({"error": "Car not found"}), 404
+    return jsonify([r.to_dict() for r in car.rentals])
+
+
+@app.get('/api/cars/stats')
+def stats():
+    rows = (
+        db.session.query(
+            Car.brand,
+            func.count(Rental.id).label('rentals_count'),
+            func.sum(Car.price_per_day).label('total_price'),
+            func.avg(Car.price_per_day).label('avg_price'),
+        )
+        .outerjoin(Rental, Rental.car_id == Car.id)
+        .group_by(Car.brand)
+        .all()
+    )
+    return jsonify([
+        {
+            "brand": r.brand,
+            "rentals_count": int(r.rentals_count or 0),
+            "total_price": int(r.total_price or 0),
+            "avg_price": float(r.avg_price or 0),
+        }
+        for r in rows
+    ])
+
+
 @app.route('/docs')
 def docs():
     html = """
@@ -127,7 +328,7 @@ def docs():
             SwaggerUIBundle({
                 url: "/openapi.json",
                 dom_id: '#swagger-ui',
-                presets: [SwaggerUIBundle.presets.apis, SwaggerUIBundle.SwaggerUIStandalonePreset]
+                presets: [SwaggerUIBundle.presets.apis]
             });
         </script>
     </body>
@@ -135,99 +336,34 @@ def docs():
     """
     return html
 
-# Ручная спецификация OpenAPI
+
 @app.route('/openapi.json')
 def openapi_spec():
-    car_schema = {
-        "type": "object",
-        "required": ["brand", "model", "price_per_day"],
-        "properties": {
-            "brand":         {"type": "string", "minLength": 1},
-            "model":         {"type": "string", "minLength": 1},
-            "price_per_day": {"type": "integer", "minimum": 0},
-            "available":     {"type": "boolean", "default": True},
-        },
-    }
-    car_patch_schema = {
-        "type": "object",
-        "properties": {
-            "brand":         {"type": "string", "minLength": 1},
-            "model":         {"type": "string", "minLength": 1},
-            "price_per_day": {"type": "integer", "minimum": 0},
-            "available":     {"type": "boolean"},
-        },
-    }
-    id_param = {
-        "name": "id",
-        "in": "path",
-        "required": True,
-        "schema": {"type": "integer"},
-    }
-
     spec = {
         "openapi": "3.0.0",
-        "info": {"title": "Car Rental API", "version": "1.0"},
+        "info": {"title": "Car Rental API", "version": "3.0"},
         "paths": {
             "/api/cars": {
-                "get": {
-                    "summary": "List cars",
-                    "parameters": [
-                        {"name": "limit",  "in": "query", "required": False, "schema": {"type": "integer"}},
-                        {"name": "offset", "in": "query", "required": False, "schema": {"type": "integer", "default": 0}},
-                        {"name": "brand",  "in": "query", "required": False, "schema": {"type": "string"}},
-                    ],
-                    "responses": {"200": {"description": "OK"}},
-                },
-                "post": {
-                    "summary": "Create car",
-                    "requestBody": {
-                        "required": True,
-                        "content": {"application/json": {"schema": car_schema}},
-                    },
-                    "responses": {
-                        "201": {"description": "Created"},
-                        "400": {"description": "Bad Request"},
-                    },
-                },
+                "get": {"summary": "List cars"},
+                "post": {"summary": "Create car"}
             },
             "/api/cars/{id}": {
-                "get": {
-                    "summary": "Get car",
-                    "parameters": [id_param],
-                    "responses": {"200": {"description": "OK"}, "404": {"description": "Not Found"}},
-                },
-                "patch": {
-                    "summary": "Update car",
-                    "parameters": [id_param],
-                    "requestBody": {
-                        "required": True,
-                        "content": {"application/json": {"schema": car_patch_schema}},
-                    },
-                    "responses": {
-                        "200": {"description": "OK"},
-                        "400": {"description": "Bad Request"},
-                        "404": {"description": "Not Found"},
-                    },
-                },
-                "delete": {
-                    "summary": "Delete car",
-                    "parameters": [id_param],
-                    "responses": {"204": {"description": "No Content"}, "404": {"description": "Not Found"}},
-                },
+                "get": {"summary": "Get car"},
+                "patch": {"summary": "Update car"},
+                "delete": {"summary": "Delete car"}
             },
-        },
+            "/api/cars/{id}/rentals": {
+                "get": {"summary": "List rentals"},
+                "post": {"summary": "Create rental"}
+            },
+            "/api/cars/stats": {"get": {"summary": "Statistics"}},
+            "/auth/register": {"post": {"summary": "Register user"}},
+            "/auth/login": {"post": {"summary": "Login (JWT)"}},
+            "/auth/me": {"get": {"summary": "Current user"}}
+        }
     }
     return jsonify(spec)
 
-@app.route('/')
-def index():
-    return jsonify({
-        "service": "Car Rental API",
-        "docs": "/docs",
-        "openapi": "/openapi.json",
-        "health": "/health",
-        "cars": "/api/cars"
-    })
 
 if __name__ == '__main__':
     app.run(port=8000, debug=True)
