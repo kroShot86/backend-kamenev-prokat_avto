@@ -2,7 +2,7 @@ import os
 import time
 from datetime import timedelta
 from functools import wraps
-from flask import Flask, request, jsonify, g
+from flask import Flask, request, jsonify, g, render_template, session
 from pydantic import BaseModel, Field, ValidationError
 from dotenv import load_dotenv
 from flask_migrate import Migrate
@@ -10,6 +10,7 @@ from flask_bcrypt import Bcrypt
 from flask_jwt_extended import (
     JWTManager, create_access_token, verify_jwt_in_request, get_jwt_identity
 )
+from flask_wtf.csrf import CSRFProtect, generate_csrf, validate_csrf, CSRFError
 from sqlalchemy import func
 
 from models import db, Car, Rental, User
@@ -21,17 +22,24 @@ app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv('DATABASE_URL', 'sqlite:///car
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY', 'super-secret-default-change-me')
 app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(seconds=int(os.getenv('JWT_TTL_SECONDS', 3600)))
+app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'super-secret-key-change-me')
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_SECURE'] = False
 
 db.init_app(app)
 migrate = Migrate(app, db)
 bcrypt = Bcrypt(app)
 jwt = JWTManager(app)
+csrf = CSRFProtect(app)
 
-# ---------- Pydantic-модели ----------
+
+# Модели Pydantic
 class UserIn(BaseModel):
     username: str = Field(..., min_length=3)
     password: str = Field(..., min_length=6)
     email: str | None = None
+
 
 class CarIn(BaseModel):
     brand: str = Field(..., min_length=1)
@@ -39,28 +47,59 @@ class CarIn(BaseModel):
     price_per_day: int = Field(..., ge=0)
     available: bool = True
 
+
 class CarPatch(BaseModel):
     brand: str | None = Field(default=None, min_length=1)
     model: str | None = Field(default=None, min_length=1)
     price_per_day: int | None = Field(default=None, ge=0)
     available: bool | None = None
 
+
 class RentalIn(BaseModel):
     renter_name: str = Field(..., min_length=1)
     taken_at: str = Field(..., min_length=10, max_length=10)
 
-# ---------- Логирование ----------
+
+# Логирование
 @app.before_request
 def start_timer():
     g.start_time = time.time()
 
+
 @app.after_request
 def log_request(response):
-    duration = (time.time() - g.start_time) * 1000
-    print(f"{request.method} {request.path} {response.status_code} {duration:.1f}ms")
+    if hasattr(g, 'start_time'):
+        duration = (time.time() - g.start_time) * 1000
+        print(f"{request.method} {request.path} {response.status_code} {duration:.1f}ms")
     return response
 
-# ---------- Хелпер валидации ----------
+
+
+@app.before_request
+def csrf_protect_for_cookies():
+    if request.method in ['GET', 'HEAD', 'OPTIONS']:
+        return
+
+
+    auth_header = request.headers.get('Authorization', '')
+    if auth_header.startswith('Bearer ') or request.authorization:
+        return
+
+
+    if request.path in ['/auth/register', '/auth/login', '/auth/session', '/auth/logout']:
+        return
+
+    if session.get('user_id'):
+        token = request.headers.get('X-CSRFToken') or request.form.get('csrf_token')
+        if not token:
+            return jsonify({"error": "CSRF token is missing"}), 403
+        try:
+            validate_csrf(token)
+        except CSRFError:
+            return jsonify({"error": "Invalid CSRF token"}), 403
+
+
+# Хелпер валидации
 def validate(model_cls, data):
     try:
         return model_cls(**data), None
@@ -69,16 +108,22 @@ def validate(model_cls, data):
         field = err['loc'][0]
         return None, (jsonify({"error": err['msg'], "field": field}), 400)
 
-# ---------- Health ----------
+
+# Health
 @app.get('/health')
 def health():
     return jsonify({"status": "ok"})
 
-# ============================================================
-# ДЕКОРАТОРЫ АВТОРИЗАЦИИ
-# ============================================================
+
+# Отдача страницы
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+
+
+# Декораторы авторизации
 def auth_required(f):
-    """Проверяет либо JWT (Bearer), либо Basic Auth."""
     @wraps(f)
     def decorated(*args, **kwargs):
         auth_header = request.headers.get('Authorization', '')
@@ -93,6 +138,7 @@ def auth_required(f):
             except Exception:
                 return jsonify({"error": "Invalid token"}), 401
 
+
         auth = request.authorization
         if auth and auth.username and auth.password:
             user = User.query.filter_by(username=auth.username).first()
@@ -100,12 +146,19 @@ def auth_required(f):
                 g.current_user = user
                 return f(*args, **kwargs)
 
+        user_id = session.get('user_id')
+        if user_id:
+            user = db.session.get(User, int(user_id))
+            if user:
+                g.current_user = user
+                return f(*args, **kwargs)
+
         return jsonify({"error": "Unauthorized"}), 401
+
     return decorated
 
 
 def owner_required(f):
-    """Проверяет владельца записи."""
     @wraps(f)
     def decorated(*args, **kwargs):
         user = getattr(g, 'current_user', None)
@@ -129,13 +182,14 @@ def owner_required(f):
 
         g.car = car
         return f(*args, **kwargs)
+
     return decorated
 
-# ============================================================
-# ЭНДПОИНТЫ
-# ============================================================
 
+
+# Эндпоинты
 @app.post('/auth/register')
+@csrf.exempt
 def register():
     body = request.get_json(silent=True)
     if body is None:
@@ -157,6 +211,7 @@ def register():
 
 
 @app.post('/auth/login')
+@csrf.exempt
 def login():
     body = request.get_json(silent=True)
     if not body or 'username' not in body or 'password' not in body:
@@ -170,6 +225,32 @@ def login():
     return jsonify({"access_token": access_token}), 200
 
 
+@app.post('/auth/session')
+@csrf.exempt
+def login_session():
+    body = request.get_json(silent=True)
+    if not body or 'username' not in body or 'password' not in body:
+        return jsonify({"error": "Missing username or password"}), 400
+
+    user = User.query.filter_by(username=body['username']).first()
+    if not user or not user.check_password(body['password']):
+        return jsonify({"error": "Invalid credentials"}), 401
+
+    session['user_id'] = user.id
+    session['role'] = user.role
+
+    response = jsonify({"message": "Logged in"})
+    response.headers['X-CSRFToken'] = generate_csrf()
+    return response, 200
+
+
+@app.post('/auth/logout')
+@csrf.exempt
+def logout():
+    session.clear()
+    return jsonify({"message": "Logged out"}), 200
+
+
 @app.get('/auth/me')
 @auth_required
 def me():
@@ -179,6 +260,7 @@ def me():
 
 @app.post('/api/cars')
 @auth_required
+@csrf.exempt
 def create_car():
     body = request.get_json(silent=True)
     if body is None:
@@ -229,6 +311,7 @@ def get_car(car_id):
 @app.patch('/api/cars/<int:car_id>')
 @auth_required
 @owner_required
+@csrf.exempt
 def update_car(car_id):
     car = g.car
     body = request.get_json(silent=True)
@@ -248,6 +331,7 @@ def update_car(car_id):
 @app.delete('/api/cars/<int:car_id>')
 @auth_required
 @owner_required
+@csrf.exempt
 def delete_car(car_id):
     car = g.car
     db.session.delete(car)
@@ -257,6 +341,7 @@ def delete_car(car_id):
 
 @app.post('/api/cars/<int:car_id>/rentals')
 @auth_required
+@csrf.exempt
 def create_rental(car_id):
     car = db.session.get(Car, car_id)
     if not car:
@@ -312,58 +397,16 @@ def stats():
     ])
 
 
-@app.route('/docs')
-def docs():
-    html = """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Car Rental API Docs</title>
-        <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.9.0/swagger-ui.css" />
-    </head>
-    <body>
-        <div id="swagger-ui"></div>
-        <script src="https://unpkg.com/swagger-ui-dist@5.9.0/swagger-ui-bundle.js"></script>
-        <script>
-            SwaggerUIBundle({
-                url: "/openapi.json",
-                dom_id: '#swagger-ui',
-                presets: [SwaggerUIBundle.presets.apis]
-            });
-        </script>
-    </body>
-    </html>
-    """
-    return html
 
-
-@app.route('/openapi.json')
-def openapi_spec():
-    spec = {
-        "openapi": "3.0.0",
-        "info": {"title": "Car Rental API", "version": "3.0"},
-        "paths": {
-            "/api/cars": {
-                "get": {"summary": "List cars"},
-                "post": {"summary": "Create car"}
-            },
-            "/api/cars/{id}": {
-                "get": {"summary": "Get car"},
-                "patch": {"summary": "Update car"},
-                "delete": {"summary": "Delete car"}
-            },
-            "/api/cars/{id}/rentals": {
-                "get": {"summary": "List rentals"},
-                "post": {"summary": "Create rental"}
-            },
-            "/api/cars/stats": {"get": {"summary": "Statistics"}},
-            "/auth/register": {"post": {"summary": "Register user"}},
-            "/auth/login": {"post": {"summary": "Login (JWT)"}},
-            "/auth/me": {"get": {"summary": "Current user"}}
-        }
-    }
-    return jsonify(spec)
+@app.after_request
+def set_security_headers(response):
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    return response
 
 
 if __name__ == '__main__':
     app.run(port=8000, debug=True)
+
+
+#backcheck --lab 3 --stars

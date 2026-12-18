@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>Прокат автомобилей</title>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self';">
+    <style>
+        body { font-family: sans-serif; margin: 2em; background: #f9f9f9; }
+        h1, h2 { color: #333; }
+        .car { border: 1px solid #ccc; padding: 15px; margin-bottom: 10px; background: #fff; border-radius: 5px; }
+        .error { color: red; font-weight: bold; }
+        .section { margin-top: 20px; padding: 15px; background: #fff; border-radius: 5px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+        input, button { padding: 8px; margin: 5px 0; }
+        button { cursor: pointer; background: #007bff; color: white; border: none; border-radius: 3px; }
+        button:hover { background: #0056b3; }
+        .delete-btn { background: #dc3545; }
+        .delete-btn:hover { background: #a71d2a; }
+        .edit-btn { background: #ffc107; color: #000; }
+        .edit-btn:hover { background: #e0a800; }
+        .rentals-btn { background: #17a2b8; }
+        .rentals-btn:hover { background: #138496; }
+        #login-section, #app-section { display: none; }
+        #rentals-section { display: none; margin-top: 20px; padding: 15px; background: #eef; border-radius: 5px; }
+    </style>
+</head>
+<body>
+    <h1>Прокат автомобилей</h1>
+
+
+    <div id="login-section" class="section" style="display: block;">
+        <h2>Вход</h2>
+        <form id="login-form">
+            <input type="text" id="username" placeholder="Логин" required>
+            <input type="password" id="password" placeholder="Пароль" required>
+            <button type="submit">Войти</button>
+        </form>
+        <p id="login-error" class="error"></p>
+    </div>
+
+
+    <div id="app-section" class="section">
+        <h2>Добавить / Редактировать машину</h2>
+        <form id="create-form">
+            <input type="hidden" id="editing-id" value="">
+            <input type="text" id="brand" placeholder="Марка" required>
+            <input type="text" id="model" placeholder="Модель" required>
+            <input type="number" id="price" placeholder="Цена за день" required>
+            <button type="submit">Создать</button>
+            <button type="button" id="cancel-edit-btn" style="display:none;" class="delete-btn">Отмена</button>
+        </form>
+        <p id="create-error" class="error"></p>
+
+        <h2>Список машин</h2>
+        <div id="cars-list"></div>
+
+
+        <div id="rentals-section">
+            <h3>Аренды для машины <span id="rentals-car-id"></span></h3>
+            <div id="rentals-list"></div>
+            <h4>Добавить аренду</h4>
+            <form id="rental-form">
+                <input type="text" id="renter-name" placeholder="Имя арендатора" required>
+                <input type="text" id="taken-at" placeholder="Дата (YYYY-MM-DD)" required>
+                <button type="submit">Добавить аренду</button>
+            </form>
+            <p id="rental-error" class="error"></p>
+            <button type="button" id="close-rentals-btn" class="delete-btn">Закрыть</button>
+        </div>
+
+        <button id="logout-btn" class="delete-btn">Выйти</button>
+    </div>
+
+    <div id="public-section" class="section">
+        <h2>Все машины (без входа)</h2>
+        <div id="public-cars-list"></div>
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
