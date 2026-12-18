@@ -51,5 +51,26 @@
     "register_extra": {"email": "bc@example.com"}
   },
   "stats_path": "/api/cars/stats",
-  "cookie": { "login_path": "/auth/session" }
+  "cookie": { "login_path": "/auth/session" },
+  "compose_service": "backend",
+  "second_service": {
+    "name": "reports",
+    "trigger": {
+      "method": "POST",
+      "path": "/api/cars/{id}/rentals",
+      "body": { "renter_name": "Иванов", "taken_at": "2026-10-01" }
+    },
+    "expect_when_down": [502, 503, 504]
+  },
+  "proxy_url": "http://localhost:8080",
+  "cache": { "path": "/api/cars/stats", "header": "X-Cache" },
+  "broker": {
+    "consumer": "notifier",
+    "trigger": {
+      "method": "POST",
+      "path": "/api/cars/{id}/rentals",
+      "body": { "renter_name": "bc-{tag}", "taken_at": "2026-10-01" }
+    }
+  },
+  "public_url": null
 }
