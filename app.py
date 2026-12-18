@@ -1,5 +1,8 @@
 import os
 import time
+import requests
+import redis
+import json as _json
 from datetime import timedelta
 from functools import wraps
 from flask import Flask, request, jsonify, g, render_template, session
@@ -26,12 +29,25 @@ app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'super-secret-key-change-me')
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['SESSION_COOKIE_SECURE'] = False
+app.config['REPORTS_URL'] = os.getenv('REPORTS_URL', 'http://reports:5000')
+app.config['REDIS_URL'] = os.getenv('REDIS_URL', 'redis://redis:6379/0')
 
 db.init_app(app)
 migrate = Migrate(app, db)
 bcrypt = Bcrypt(app)
 jwt = JWTManager(app)
 csrf = CSRFProtect(app)
+
+
+def _redis():
+    return redis.Redis.from_url(app.config['REDIS_URL'])
+
+
+def _cache_invalidate():
+    try:
+        _redis().delete('stats')
+    except Exception as e:
+        print(f"[backend] cache invalidate failed: {e}", flush=True)
 
 
 # Модели Pydantic
@@ -70,9 +86,8 @@ def start_timer():
 def log_request(response):
     if hasattr(g, 'start_time'):
         duration = (time.time() - g.start_time) * 1000
-        print(f"{request.method} {request.path} {response.status_code} {duration:.1f}ms")
+        print(f"{request.method} {request.path} {response.status_code} {duration:.1f}ms", flush=True)
     return response
-
 
 
 @app.before_request
@@ -80,11 +95,9 @@ def csrf_protect_for_cookies():
     if request.method in ['GET', 'HEAD', 'OPTIONS']:
         return
 
-
     auth_header = request.headers.get('Authorization', '')
     if auth_header.startswith('Bearer ') or request.authorization:
         return
-
 
     if request.path in ['/auth/register', '/auth/login', '/auth/session', '/auth/logout']:
         return
@@ -121,7 +134,6 @@ def index():
     return render_template('index.html')
 
 
-
 # Декораторы авторизации
 def auth_required(f):
     @wraps(f)
@@ -137,7 +149,6 @@ def auth_required(f):
                     return f(*args, **kwargs)
             except Exception:
                 return jsonify({"error": "Invalid token"}), 401
-
 
         auth = request.authorization
         if auth and auth.username and auth.password:
@@ -184,7 +195,6 @@ def owner_required(f):
         return f(*args, **kwargs)
 
     return decorated
-
 
 
 # Эндпоинты
@@ -275,6 +285,7 @@ def create_car():
     car.owner_id = user.id
     db.session.add(car)
     db.session.commit()
+    _cache_invalidate()
     return jsonify(car.to_dict()), 201
 
 
@@ -325,6 +336,7 @@ def update_car(car_id):
     for key, value in patch.model_dump(exclude_unset=True).items():
         setattr(car, key, value)
     db.session.commit()
+    _cache_invalidate()
     return jsonify(car.to_dict())
 
 
@@ -336,6 +348,7 @@ def delete_car(car_id):
     car = g.car
     db.session.delete(car)
     db.session.commit()
+    _cache_invalidate()
     return '', 204
 
 
@@ -358,10 +371,36 @@ def create_rental(car_id):
     if err:
         return err
 
+    try:
+        r = requests.post(
+            f"{app.config['REPORTS_URL']}/report",
+            json={
+                "car_id": car_id,
+                "renter_name": rental_in.renter_name,
+                "taken_at": rental_in.taken_at,
+            },
+            timeout=3,
+        )
+        if r.status_code >= 500:
+            return jsonify({"error": "Reports service error"}), 503
+    except requests.RequestException:
+        return jsonify({"error": "Reports service unavailable"}), 503
+
     rental = Rental(car_id=car_id, renter_name=rental_in.renter_name, taken_at=rental_in.taken_at)
     car.available = False
     db.session.add(rental)
     db.session.commit()
+
+    try:
+        _redis().xadd(
+            "rentals",
+            {"event": f"rental created renter={rental_in.renter_name}"},
+            maxlen=1000,
+        )
+    except Exception as e:
+        print(f"[backend] publish failed: {e}", flush=True)
+
+    _cache_invalidate()
     return jsonify(rental.to_dict()), 201
 
 
@@ -375,6 +414,18 @@ def list_rentals(car_id):
 
 @app.get('/api/cars/stats')
 def stats():
+    r = _redis()
+    try:
+        cached = r.get('stats')
+    except Exception as e:
+        print(f"[backend] cache read failed: {e}", flush=True)
+        cached = None
+
+    if cached:
+        resp = jsonify(_json.loads(cached))
+        resp.headers['X-Cache'] = 'HIT'
+        return resp
+
     rows = (
         db.session.query(
             Car.brand,
@@ -386,7 +437,7 @@ def stats():
         .group_by(Car.brand)
         .all()
     )
-    return jsonify([
+    result = [
         {
             "brand": r.brand,
             "rentals_count": int(r.rentals_count or 0),
@@ -394,8 +445,15 @@ def stats():
             "avg_price": float(r.avg_price or 0),
         }
         for r in rows
-    ])
+    ]
+    try:
+        r.set('stats', _json.dumps(result), ex=60)
+    except Exception as e:
+        print(f"[backend] cache write failed: {e}", flush=True)
 
+    resp = jsonify(result)
+    resp.headers['X-Cache'] = 'MISS'
+    return resp
 
 
 @app.after_request
@@ -407,6 +465,3 @@ def set_security_headers(response):
 
 if __name__ == '__main__':
     app.run(port=8000, debug=True)
-
-
-#backcheck --lab 3 --stars

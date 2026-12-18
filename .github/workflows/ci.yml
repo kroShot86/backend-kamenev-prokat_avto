@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create .env
+        run: cp .env.example .env
+
+      - name: Build and start
+        run: docker compose up -d --build
+
+      - name: Wait for nginx
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8080/health; then break; fi
+            sleep 2
+          done
+
+      - name: Run API tests
+        run: |
+          pip install requests pytest
+          pytest tests/test_api.py -v
