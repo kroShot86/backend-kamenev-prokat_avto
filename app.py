@@ -39,6 +39,7 @@ class CarIn(BaseModel):
     price_per_day: int = Field(..., ge=0)
     available: bool = True
 
+
 class CarPatch(BaseModel):
     brand: str | None = Field(default=None, min_length=1)
     model: str | None = Field(default=None, min_length=1)
@@ -53,6 +54,7 @@ class RentalIn(BaseModel):
 @app.before_request
 def start_timer():
     g.start_time = time.time()
+
 
 @app.after_request
 def log_request(response):
